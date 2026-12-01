@@ -48,7 +48,7 @@ Use an origin-only referrer on the hosted signup form. Suppress the referrer on 
 
 A publication can connect its existing website through a Cloudflare service binding. A dedicated random `PUBLISHER_INTEGRATION_KEY` authorizes requests under `/integrations/publisher/`. Its routes accept a reader signup, list or acknowledge a bounded batch of events, and apply an opt-out reported by a previous provider. Operator sign-in and MCP continue to require an allowlisted identity.
 
-A new signup can carry an opaque UUID from the publication's consent-aware measurement service. Newsman persists a receipt and the first confirmation with a stable subscriber identifier. The consumer acknowledges events after committing them durably. Duplicate form submissions and confirmation links do not create additional lead or first-confirmation events. The publication decides whether a signup qualifies for advertising measurement. Unmeasured confirmations carry no email hash.
+A new signup can carry an opaque reference from the publication's consent-aware measurement service: a lowercase hyphenated UUID, or a 1–32 digit advertising lead identifier such as a Meta `leadgen_id`. An absent reference is accepted and is not measured. Newsman persists a receipt and the first confirmation with a stable subscriber identifier, and echoes the original reference on both events. The consumer acknowledges events after committing them durably. Duplicate form submissions and confirmation links do not create additional lead or first-confirmation events. The publication decides whether a signup qualifies for advertising measurement. Unmeasured confirmations carry no email hash.
 
 ### Reader confirmation experience
 

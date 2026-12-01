@@ -136,3 +136,76 @@ test('publisher signup, one 48-hour reminder, scanner-safe first confirmation an
   await due(); await tick();
   assert.equal((await messages()).length,2);
 });
+
+test('publisher signup accepts a Meta leadgen id, a UUID, or null and rejects a malformed signup reference', async t => {
+  const secret = 'publication-integration-local-fixture-only';
+  const {mf, origin, close} = await startRuntime({bindings:{PUBLISHER_INTEGRATION_KEY:secret}});
+  t.after(close);
+  const db = await mf.getD1Database('DB');
+  const service = async (path, body) => fetch(origin+'/integrations/publisher/'+path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers:{Authorization:'Bearer '+secret, 'Content-Type':'application/json'},
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const lead = '1819482482687440';
+  const email = 'instant-form@example.test';
+  const input = {email, signup_id:lead, campaign:{utm_source:'meta', utm_medium:'lead_form'}};
+  const created = await service('subscribe', input);
+  assert.equal(created.status, 200);
+  const first = await created.json();
+  assert.equal(typeof first.receipt.id, 'string');
+  assert.deepEqual(await (await service('subscribe', input)).json(), first);
+  const stored = JSON.parse((await db.prepare("SELECT body FROM newsman_records WHERE kind='subscriber' AND id=?").bind(first.receipt.id).first()).body);
+  assert.equal(stored.publisher_signup_id, lead);
+
+  const padded = '001819482482687440';
+  const paddedRes = await service('subscribe', {email:'padded-lead@example.test', signup_id:padded});
+  assert.equal(paddedRes.status, 200);
+  const paddedBody = await paddedRes.json();
+  assert.equal(typeof paddedBody.receipt.id, 'string');
+  const max = '9'.repeat(32);
+  const maxRes = await service('subscribe', {email:'max-lead@example.test', signup_id:max});
+  assert.equal(maxRes.status, 200);
+  const maxBody = await maxRes.json();
+  const uuid = key();
+  const uuidRes = await service('subscribe', {email:'uuid-lead@example.test', signup_id:uuid});
+  assert.equal(uuidRes.status, 200);
+  const uuidBody = await uuidRes.json();
+  assert.equal(typeof uuidBody.receipt.id, 'string');
+  const absent = await service('subscribe', {email:'unmeasured@example.test', signup_id:null});
+  assert.equal(absent.status, 200);
+  assert.deepEqual(await absent.json(), {accepted:true, receipt:null});
+  const omitted = await service('subscribe', {email:'omitted-ref@example.test'});
+  assert.equal(omitted.status, 200);
+  assert.deepEqual(await omitted.json(), {accepted:true, receipt:null});
+
+  const mail = JSON.parse((await db.prepare("SELECT body FROM newsman_records WHERE kind='mail_queue' AND json_extract(body,'$.subscriber_id')=?").bind(first.receipt.id).first()).body);
+  const token = mail.text.match(/\/confirm\/(\S+)/)[1];
+  const link = origin+'/confirm/'+token;
+  assert.equal((await fetch(link)).status, 200);
+  const row = () => db.prepare("SELECT body FROM newsman_records WHERE kind='subscriber' AND id=?").bind(first.receipt.id).first();
+  assert.equal(JSON.parse((await row()).body).status, 'pending');
+  assert.equal((await fetch(link, {method:'POST', headers:{Origin:origin}, redirect:'manual'})).status, 303);
+  assert.equal((await fetch(link, {method:'POST', headers:{Origin:origin}, redirect:'manual'})).status, 303);
+  const events = (await (await service('events')).json()).items;
+  const leadEvents = events.filter(e => e.subscriber === first.receipt.id);
+  assert.deepEqual(leadEvents.map(e => e.type).sort(), ['accepted', 'confirmed']);
+  assert.ok(leadEvents.every(e => e.signup_id === lead && typeof e.signup_id === 'string'));
+  assert.match(leadEvents.find(e => e.type === 'confirmed').email_hash, /^[0-9a-f]{64}$/);
+  assert.equal(events.find(e => e.subscriber === paddedBody.receipt.id).signup_id, padded);
+  assert.equal(events.find(e => e.subscriber === maxBody.receipt.id).signup_id, max);
+  assert.equal(events.find(e => e.subscriber === uuidBody.receipt.id).signup_id, uuid);
+
+  for (const signup_id of ['', 'not-a-lead', '1819482482687440 ', ' 1819482482687440', '1819482482687440\n', '1819482482687440\u0001', '12a', '1'.repeat(33), '550E8400-E29B-41D4-A716-446655440000', '550e8400e29b41d4a716446655440000']) {
+    const rejected = await service('subscribe', {email:'bad-ref@example.test', signup_id});
+    assert.equal(rejected.status, 422, JSON.stringify(signup_id));
+    assert.deepEqual(await rejected.json(), {error:{code:'invalid_input', message:'Invalid signup reference', retryable:false}});
+  }
+  const numbered = await fetch(origin+'/integrations/publisher/subscribe', {
+    method:'POST',
+    headers:{Authorization:'Bearer '+secret, 'Content-Type':'application/json'},
+    body:'{"email":"numeric-json@example.test","signup_id":1819482482687440}'
+  });
+  assert.equal(numbered.status, 422);
+  assert.equal((await db.prepare("SELECT count(*) n FROM newsman_records WHERE kind='subscriber' AND json_extract(body,'$.email')='bad-ref@example.test'").first()).n, 0);
+});
