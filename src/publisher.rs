@@ -9,6 +9,24 @@ use worker::{Env, Method, Request, Response};
 
 const BATCH: usize = 32;
 
+/// A measurement reference is absent, a canonical hyphenated UUID, or a 1–32 digit
+/// advertising lead id such as a Meta `leadgen_id` (`^[0-9]{1,32}$`).
+fn valid_signup_reference(value: &Value) -> bool {
+    value.is_null() || value.as_str().is_some_and(valid_signup_id)
+}
+
+fn valid_signup_id(value: &str) -> bool {
+    hyphenated_uuid(value) || numeric_lead_id(value)
+}
+
+fn hyphenated_uuid(value: &str) -> bool {
+    uuid::Uuid::parse_str(value).is_ok_and(|id| id.hyphenated().to_string() == value)
+}
+
+fn numeric_lead_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 32 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 pub fn record_event(tx: &mut Tx<'_>, sub: &Value, event: &str) -> Res<()> {
     let Some(created) = sub["publisher_signup_at"].as_i64() else {
         return Ok(());
@@ -34,14 +52,10 @@ pub fn record_event(tx: &mut Tx<'_>, sub: &Value, event: &str) -> Res<()> {
 async fn accept(tx: &mut Tx<'_>, input: &Value) -> Res<Value> {
     let email = audience::email_key(req_str(input, "email")?)
         .ok_or_else(|| AppError::invalid("Invalid email"))?;
-    let reference = input["signup_id"].as_str();
-    if !input["signup_id"].is_null()
-        && !reference.is_some_and(|s| {
-            uuid::Uuid::parse_str(s).is_ok_and(|u| u.hyphenated().to_string() == s)
-        })
-    {
+    if !valid_signup_reference(&input["signup_id"]) {
         return Err(AppError::invalid("Invalid signup reference"));
     }
+    let reference = input["signup_id"].as_str();
     let prior = audience::lookup(tx, &email).await?;
     if prior.as_ref().is_none_or(|s| {
         matches!(s["status"].as_str(), Some("pending" | "unsubscribed"))
@@ -132,4 +146,54 @@ pub async fn http(mut req: Request, env: &Env) -> Res<Response> {
         return Ok(Response::from_json(&result)?);
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signup_reference_accepts_uuid_numeric_lead_and_null() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        assert!(valid_signup_reference(&Value::Null));
+        assert!(valid_signup_reference(&json!(uuid)));
+        assert!(valid_signup_reference(&json!("1819482482687440")));
+        assert!(valid_signup_reference(&json!("0")));
+        assert!(valid_signup_reference(&json!("001819482482687440")));
+        let max = "9".repeat(32);
+        assert!(valid_signup_reference(&json!(max)));
+    }
+
+    #[test]
+    fn signup_reference_rejects_malformed_values() {
+        for value in [
+            "",
+            "not-a-lead",
+            "lead_1819482482687440",
+            "1819482482687440 ",
+            " 1819482482687440",
+            "1819482482687440\n",
+            "1819482482687440\t",
+            "1819482482687440\u{0001}",
+            "12a",
+            "1.0",
+            "+1819482482687440",
+            "-1",
+            "1e10",
+            "\u{0661}",
+            "550E8400-E29B-41D4-A716-446655440000",
+            "550e8400e29b41d4a716446655440000",
+            "{550e8400-e29b-41d4-a716-446655440000}",
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+            "550e8400-e29b-41d4-a716-446655440000 ",
+        ] {
+            assert!(!valid_signup_reference(&json!(value)), "{value:?}");
+        }
+        let too_long = "1".repeat(33);
+        assert!(!valid_signup_reference(&json!(too_long)));
+        assert!(!valid_signup_reference(&json!(1819482482687440_u64)));
+        assert!(!valid_signup_reference(&json!(true)));
+        assert!(!valid_signup_reference(&json!(["1819482482687440"])));
+        assert!(!valid_signup_reference(&json!({"id": "1819482482687440"})));
+    }
 }
