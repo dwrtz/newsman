@@ -120,6 +120,12 @@ async fn delivery_report(
             ));
         }
     }
+    if kind == "edition" {
+        rows.extend(
+            crate::engagement::media_kit(tx, &w.start.to_rfc3339(), &w.end.to_rfc3339(), issue)
+                .await?,
+        );
+    }
     let tracking = settings(tx).await?["click_tracking"]
         .as_bool()
         .unwrap_or(false);
@@ -133,7 +139,9 @@ async fn delivery_report(
         .list("click")
         .await?
         .into_iter()
-        .filter(|v| w.contains(&v["at"]) && issue.is_none_or(|id| v["issue_id"] == id))
+        .filter(|v| {
+            v["test"] != true && w.contains(&v["at"]) && issue.is_none_or(|id| v["issue_id"] == id)
+        })
         .collect::<Vec<_>>();
     if !tracking && clicks.is_empty() && links.is_empty() {
         rows.push(json!({"label":"unique clickers","unit":"readers","unavailable_reason":"Click tracking is off.","source":"first_party_redirect"}));
@@ -350,6 +358,13 @@ async fn dashboard(tx: &Tx<'_>) -> Res<Value> {
         {"name":"Delivery","state":if paused{"warning"}else{"ready"},"detail":if paused{"Dispatch is paused."}else{"Dispatch is enabled."}},
         {"name":"Sender footer","state":if has_footer{"ready"}else{"missing"},"detail":if has_footer{"The sender footer is configured."}else{"Add a postal footer in Settings."}}
     ]});
+    let end = DateTime::parse_from_rfc3339(&now).expect("UTC clock");
+    let mut windows = Vec::new();
+    for days in [30, 90] {
+        let start = (end - chrono::Duration::days(days)).to_rfc3339();
+        windows.push(json!({"days":days,"from":start,"to":now,"metrics":crate::engagement::media_kit(tx,&start,&now,None).await?}));
+    }
+    output["audience_windows"] = json!(windows);
     if let Some(c) = scheduled.iter().min_by_key(|c| {
         let due = c["due_at"].as_str().unwrap_or("");
         (due > now.as_str(), due)

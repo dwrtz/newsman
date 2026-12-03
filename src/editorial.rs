@@ -320,7 +320,8 @@ pub async fn settings(tx: &Tx<'_>) -> Res<Value> {
     Ok(settings_entry(tx).await?["settings"].clone())
 }
 async fn settings_entry(tx: &Tx<'_>) -> Res<Value> {
-    if let Some(v) = tx.get("settings", "publication").await? {
+    if let Some(mut v) = tx.get("settings", "publication").await? {
+        tracking_defaults(&mut v["settings"], &Value::Null);
         return Ok(v);
     }
     let host = conf(tx.env, "PUBLICATION_ORIGIN")
@@ -349,7 +350,20 @@ async fn settings_entry(tx: &Tx<'_>) -> Res<Value> {
         "publication_name":conf(tx.env,"PUBLICATION_NAME").unwrap_or_else(||"newsman".into()),
         "time_zone":time_zone,"public_origin":host,"from_address":from,"reply_to":reply,
         "postal_footer":"","consent_version":"v1","archive_lag_days":archive_days,
-        "click_tracking":false,"test_recipients":[],"send_budget":0}}))
+        "click_tracking":false,"open_tracking":false,"sunset_days":90,"sunset_min_editions":8,"test_recipients":[],"send_budget":0}}))
+}
+
+// Older clients replace the entire settings object. Preserve the new fields they omitted.
+fn tracking_defaults(settings: &mut Value, previous: &Value) {
+    for (name, default) in [
+        ("open_tracking", json!(false)),
+        ("sunset_days", json!(90)),
+        ("sunset_min_editions", json!(8)),
+    ] {
+        if settings.get(name).is_none() {
+            settings[name] = previous.get(name).cloned().unwrap_or(default);
+        }
+    }
 }
 
 fn check_settings(value: &Value, local_deployment: bool) -> Res<()> {
@@ -970,12 +984,14 @@ pub async fn run(tx: &mut Tx<'_>, name: &str, a: &Value) -> Res<Value> {
         "settings_update" => {
             let entry = settings_entry(tx).await?;
             expect_version(&entry, a)?;
-            check_settings(&a["settings"], local(tx.env))?;
+            let mut settings = a["settings"].clone();
+            tracking_defaults(&mut settings, &entry["settings"]);
+            check_settings(&settings, local(tx.env))?;
             let version = entry["version"].as_u64().unwrap_or(1) + 1;
             tx.put(
                 "settings",
                 "publication",
-                json!({"id":"publication","version":version,"settings":a["settings"]}),
+                json!({"id":"publication","version":version,"settings":settings}),
             )?;
             Ok(json!({"id":"publication","version":version}))
         }

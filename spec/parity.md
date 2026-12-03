@@ -4,7 +4,7 @@ A client with the operator’s full delegated authority can do the whole job ove
 
 ## One operation registry
 
-[operations.json](operations.json) is the versioned inventory of names, scopes, views, inputs and outputs. The console uses the same inventory as MCP. The operator surface currently contains 59 tools and the separately exposed recipient surface contains five. Operators reach the HTTP adapter through `POST /api/ops/{name}` and remote clients use `POST /mcp`. Retain existing tool names for compatibility. On the wire, an “issue” is a message draft and a “campaign” is a committed delivery.
+[operations.json](operations.json) is the versioned inventory of names, scopes, views, inputs and outputs. The console uses the same inventory as MCP. The operator surface currently contains 60 tools and the separately exposed recipient surface contains five. Operators reach the HTTP adapter through `POST /api/ops/{name}` and remote clients use `POST /mcp`. Retain existing tool names for compatibility. On the wire, an “issue” is a message draft and a “campaign” is a committed delivery.
 
 | Goal | Example calls in order |
 | --- | --- |

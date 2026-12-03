@@ -1147,6 +1147,7 @@ async fn export(tx: &mut Tx<'_>, a: &Value) -> Res<Value> {
     let kind = req_str(a, "kind")?;
     let target = a["subscriber_id"].as_str();
     let filter = &a["filter"];
+    let profiles = crate::engagement::Profiles::for_filter(tx, filter).await?;
     let from = &a["from"];
     let to = &a["to"];
     let mut rows = Vec::new();
@@ -1167,7 +1168,10 @@ async fn export(tx: &mut Tx<'_>, a: &Value) -> Res<Value> {
                 "utm_campaign",
                 "utm_content",
             ];
-            for s in tx.list("subscriber").await? {
+            for mut s in tx.list("subscriber").await? {
+                if let Some(p) = &profiles {
+                    p.attach(&mut s);
+                }
                 if !matches(&s, filter)
                     || target.is_some_and(|t| s["id"] != t)
                     || !date_allowed(&s["created_at"], from, to)
@@ -1236,6 +1240,13 @@ async fn export(tx: &mut Tx<'_>, a: &Value) -> Res<Value> {
                     tx.list("subscriber")
                         .await?
                         .iter()
+                        .cloned()
+                        .map(|mut s| {
+                            if let Some(p) = &profiles {
+                                p.attach(&mut s);
+                            }
+                            s
+                        })
                         .filter(|s| matches(s, filter))
                         .filter_map(|s| s["id"].as_str().map(str::to_owned))
                         .collect::<BTreeSet<_>>(),
@@ -1255,11 +1266,59 @@ async fn export(tx: &mut Tx<'_>, a: &Value) -> Res<Value> {
                 rows.push(object_view(&v, &allowed));
             }
         }
-        "links" | "acquisition" | "cohort" => {
+        "sunset" => {
+            let mut selected = filter.clone();
+            if selected.is_null() {
+                selected = json!({});
+            }
+            if selected["engagement"].is_null() {
+                selected["engagement"] = json!("sunset_eligible");
+            }
+            let loaded;
+            let p = if let Some(p) = &profiles {
+                p
+            } else {
+                loaded = crate::engagement::Profiles::load(tx, None).await?;
+                &loaded
+            };
+            columns = vec![
+                "email",
+                "id",
+                "status",
+                "evidence",
+                "delivered_editions",
+                "first_tracked_at",
+                "last_delivery_at",
+                "last_pixel_at",
+                "last_verified_open_at",
+                "last_verified_click_at",
+                "days",
+                "min_editions",
+            ];
+            for mut sub in tx.list("subscriber").await? {
+                p.attach(&mut sub);
+                if !matches(&sub, &selected) || target.is_some_and(|id| sub["id"] != id) {
+                    continue;
+                }
+                let mut row = sub["engagement"].clone();
+                row["email"] = sub["email"].clone();
+                row["id"] = sub["id"].clone();
+                rows.push(row);
+            }
+        }
+        "edition" | "links" | "acquisition" | "cohort" => {
             if target.is_some() || !filter.is_null() {
                 return Err(invalid("Aggregate report exports support time ranges"));
             }
-            rows = crate::reporting::report(tx, a).await?;
+            let mut args = a.clone();
+            if args["from"].is_null() {
+                args["from"] =
+                    json!((chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339());
+            }
+            if args["to"].is_null() {
+                args["to"] = json!(now());
+            }
+            rows = crate::reporting::report(tx, &args).await?;
         }
         _ => return Err(invalid("Unsupported export")),
     }

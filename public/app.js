@@ -19,6 +19,7 @@ import {
   issuesView,
   compose,
   audience,
+  sunset,
   person,
   delivery,
   reports,
@@ -53,6 +54,7 @@ const byRoute = {
   overview: () => overview(),
   issues: (_, p) => issuesView(p),
   compose: (id) => compose(id),
+  sunset: (_, p) => sunset(p),
   audience: (id, p) => (id ? person(id) : audience(p)),
   delivery: (id, p) => delivery(id, p),
   reports: (_, p) => reports(p),
@@ -67,6 +69,7 @@ const labels = {
   issues: "Messages",
   compose: "Message editor",
   audience: "Audience",
+  sunset: "Sunset review",
   delivery: "Delivery",
   reports: "Reports",
   connections: "MCP connections",
@@ -160,7 +163,7 @@ async function render() {
   side.classList.remove("open");
   menu.setAttribute("aria-expanded", "false");
   sidebar(
-    tab === "compose" ? "issues" : tab === "operators" ? "settings" : tab,
+    tab === "sunset" ? "audience" : tab === "compose" ? "issues" : tab === "operators" ? "settings" : tab,
   );
   main().setAttribute("aria-busy", "true");
   try {

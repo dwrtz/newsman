@@ -1,3 +1,4 @@
+import { request as httpRequest } from 'node:http';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -164,7 +165,7 @@ test('the real HTTP MCP server and console expose the same operator and reader c
   assert.deepEqual(web, contract);
   const operatorTools = await toolsFor(operator);
   const readerTools = await toolsFor(reader);
-  assert.equal(operatorTools.length, 59);
+  assert.equal(operatorTools.length, 60);
   assert.equal(readerTools.length, 5);
   checkParity(web, operatorTools, 'operator');
   checkParity(web, readerTools, 'reader');
@@ -511,4 +512,124 @@ test('Streamable HTTP negotiates hosted client revisions and accepts batches onl
   assert.deepEqual(JSON.parse(replies[1].result.content[0].text).items,[]);
   assert.equal((await send(batch,'2025-06-18')).status,400);
   assert.equal((await send(list,'unsupported')).status,400);
+});
+
+test('tracked mail, filtered clicks, edition reports, sunset review and private CSV agree', async t => {
+  const {origin,mf}=await workspace(t);
+  const db=await mf.getD1Database('DB');
+  const web=await webSession(origin);
+  const op=await mcp(t,origin,(await token(origin)).access_token);
+  const key=()=>randomBytes(12).toString('hex');
+  const command=(name,args)=>call(op,name,{key:key(),...args});
+  const put=(kind,doc)=>db.prepare('INSERT INTO newsman_records(kind,id,body) VALUES(?,?,?)')
+    .bind(kind,doc.id,JSON.stringify(doc)).run();
+  const date=days=>new Date(Date.now()+days*86400000).toISOString();
+  const original=await call(op,'settings_get');
+  assert.equal(original.settings.open_tracking,false);
+  await command('settings_update',{expected_version:original.version,settings:{...original.settings,
+    open_tracking:true, click_tracking:true, postal_footer:'Synthetic publication',test_recipients:['proof@example.test']}});
+  const current=await call(op,'settings_get');
+  const {open_tracking,sunset_days,sunset_min_editions,...oldClient}=current.settings;
+  await command('settings_update',{expected_version:current.version,settings:oldClient});
+  assert.equal((await call(op,'settings_get')).settings.open_tracking,true);
+  const readers=['proxy','direct','mixed','clickonly','quiet'];
+  for(const id of readers) await put('subscriber',{id,email:id+'@example.test',status:'active',version:1,tags:[],first_touch:{}});
+  const issue=await command('issue_create',{draft:{title:'Measured edition',subject:'Measured edition',preheader:'Five seed deliveries',
+    html:'<p><a href="https://example.org/issue">Read the story</a></p>',plain_text:'https://example.org/issue'}});
+  const plain=await call(op,'issue_render',{id:issue.id,version:issue.version});
+  assert.doesNotMatch(plain.html,/\/o\//);
+  const health=await call(op,'health_get');
+  await command('dispatch_set',{expected_version:health.version,paused:false,reason:'Isolated test delivery'});
+  const plan=await command('send_prepare',{issue_id:issue.id,issue_version:issue.version,audience:{}});
+  await command('send_commit',{plan_id:plan.id,plan_digest:plan.digest});
+  await wake(mf);
+  const mail=(await db.prepare("SELECT body FROM newsman_records WHERE kind='capture'").all()).results.map(x=>JSON.parse(x.body));
+  assert.equal(mail.length,5);
+  const recipient=Object.fromEntries(mail.map(m=>[m.to.split('@')[0],m]));
+  const pixel=id=>recipient[id].html.match(/src="([^"]+\/o\/[^"]+\.gif)"/)[1];
+  const redirect=id=>recipient[id].text.match(/https?:\/\/[^\s]+\/r\/[^\s]+/)[0];
+  const direct={headers:{'User-Agent':'Mozilla/5.0 Thunderbird/145.0'}};
+  const clicked={redirect:'manual',headers:{'User-Agent':'Mozilla/5.0 Chrome/140.0','Sec-Fetch-User':'?1','Sec-Fetch-Dest':'document','Sec-Fetch-Mode':'navigate'}};
+  const proxy={headers:{'User-Agent':'Mozilla/5.0 GoogleImageProxy'}};
+  // fetch() sets sec-fetch-mode to cors. Use a raw request to reproduce a browser navigation.
+  const navigate=(url,headers=clicked.headers)=>new Promise((resolve,reject)=>{
+    const request=httpRequest(url,{headers},res=>{res.resume();res.on('end',()=>resolve(res.statusCode));});
+    request.on('error',reject);request.end();
+  });
+  const range={kind:'edition',issue_id:issue.id,from:date(-2),to:date(1)};
+  const value=(rows,label)=>rows.find(r=>r.label===label);
+  const before=await call(op,'report_get',range);
+  assert.ok(value(before.items,'total open rate').unavailable_reason);
+  assert.equal((await fetch(pixel('proxy'),{method:'HEAD'})).status,200);
+  const sample=await fetch(pixel('proxy'),proxy);
+  assert.equal(sample.headers.get('content-type'),'image/gif');
+  assert.match(sample.headers.get('cache-control'),/no-store/);
+  assert.equal(sample.headers.get('set-cookie'),null);
+  assert.equal(Buffer.from(await sample.arrayBuffer()).subarray(0,6).toString(),'GIF89a');
+  assert.equal((await fetch(pixel('quiet').replace(/\.[^.]+\.gif$/,'.bad.gif'))).status,200);
+  await Promise.all([fetch(pixel('mixed'),proxy),fetch(pixel('proxy'),proxy),navigate(redirect('quiet'),{...clicked.headers,Purpose:'prefetch'})]);
+  // SES can confirm delivery after the first observed fetch. Date the synthetic ledger as SES does.
+  await db.prepare("UPDATE newsman_records SET body=json_set(body,'$.delivered_at',?,'$.state','delivered') WHERE kind='attempt' AND json_extract(body,'$.kind')='campaign'").bind(date(-1)).run();
+  await fetch(pixel('direct'),direct);
+  await Promise.all([navigate(redirect('mixed')),navigate(redirect('clickonly')),fetch(pixel('direct'),direct)]);
+  const report=await call(op,'report_get',range);
+  assert.deepEqual(report,await json(await web('report_get',range)));
+  for(const [label,n,d,rate] of [['total open rate',4,5,80],['verified human open rate (estimate)',3,5,60],
+    ['machine/proxy-only share',1,4,25],['unique verified click rate',2,5,40],['verified click-to-open rate',2,3,66.67]]){
+    const r=value(report.items,label);assert.deepEqual([r.numerator,r.denominator,r.value],[n,d,rate],label);
+  }
+  for(const w of (await call(op,'dashboard_get')).audience_windows) assert.equal(value(w.metrics,'total open rate').value,80);
+  async function csv(args){
+    const job=await command('export_create',{...args,format:'csv'});
+    const file=await call(op,'file_read',{id:job.result_asset_id,offset:0,length:49152});
+    return Buffer.from(file.base64,'base64').toString();
+  }
+  const exported=await csv(range);
+  const columns=exported.split('\n')[0].trim().split(',');
+  for (const label of ['total open rate','verified human open rate (estimate)','machine/proxy-only share']) {
+    const row=exported.split('\n').map(line=>line.trim().split(',')).find(cells=>cells[columns.indexOf('label')]===label);
+    const expected=value(report.items,label);
+    for(const field of ['numerator','denominator','value']) assert.equal(Number(row[columns.indexOf(field)]),expected[field]);
+  }
+  const tracked=(await db.prepare("SELECT body FROM newsman_records WHERE kind IN ('open','click')").all()).results.map(x=>JSON.parse(x.body));
+  assert.ok(tracked.every(e=>e.reason && e.rule_version===1 && !JSON.stringify(e).includes('Mozilla')));
+  await command('send_test',{issue_id:issue.id,issue_version:issue.version,recipient:'proof@example.test'});
+  await wake(mf);
+  const proof=(await waitForMail(mf,m=>m.to==='proof@example.test'))[0];
+  const proofPixel=proof.html.match(/src="([^"]+\/o\/[^"]+)"/)[1];
+  await fetch(proofPixel,proxy);
+  await fetch(proof.text.match(/https?:\/\/[^\s]+\/r\/[^\s]+/)[0],clicked);
+  assert.equal(value((await call(op,'report_get',range)).items,'total open rate').numerator,4);
+  for(const id of ['quiet','proxy','mixed']) {
+    for(const age of [101,75,64,53,42,31,20,9]){
+      await put('attempt',{id:`prior_${id}_${age}`,kind:'campaign',subscriber_id:id,issue_id:'edition_'+age,
+        state:'delivered',tracking_version:1,open_tracking:true,click_tracking:true,delivered_at:date(-age)});
+    }
+  }
+  await put('subscriber',{id:'newbie',email:'newbie@example.test',status:'active',version:1,tags:[],first_touch:{}});
+  await put('attempt',{id:'old_unmeasured',kind:'campaign',subscriber_id:'newbie',issue_id:'before-tracking',state:'delivered',delivered_at:date(-180)});
+  assert.equal((await call(op,'subscriber_get',{id:'newbie'})).engagement.status,'insufficient_history');
+  const filter={engagement:'sunset_eligible',statuses:['active']};
+  const candidates=await call(op,'segment_preview',{filter});
+  assert.deepEqual(candidates.items.map(r=>r.id),['proxy','quiet']);
+  assert.equal(candidates.items[0].engagement.evidence,'proxy_only');
+  assert.equal(candidates.items[1].engagement.evidence,'no_observed_opens');
+  assert.equal(candidates.items[1].engagement.delivered_editions,8);
+  assert.match(await csv({kind:'sunset',filter}),/quiet@example.test/);
+  await command('segment_create',{name:'Sunset review',filter});
+  const reengagement=await command('send_prepare',{issue_id:issue.id,issue_version:issue.version,audience:filter});
+  assert.equal(reengagement.cost.estimated_messages,2);
+  await navigate(redirect('quiet'));
+  const args={key:key(),ids:['proxy','quiet']};
+  const applied=await call(op,'sunset_apply',args);
+  assert.deepEqual(applied,{applied:['proxy'],skipped:['quiet']});
+  assert.deepEqual(await call(op,'sunset_apply',args),applied);
+  assert.equal((await call(op,'subscriber_get',{id:'proxy'})).suppression_reason,'inactivity');
+  assert.equal((await call(op,'subscriber_get',{id:'quiet'})).status,'active');
+  assert.equal(value((await call(op,'report_get',range)).items,'total open rate').denominator,5);
+  const sub=await call(op,'subscriber_get',{id:'mixed'});
+  await command('subscriber_erase',{id:'mixed',expected_version:sub.version,reason:'Controlled erasure test'});
+  await fetch(pixel('mixed'),proxy);
+  await navigate(redirect('mixed'));
+  assert.equal(await db.prepare("SELECT count(*) AS n FROM newsman_observations WHERE reader_id='mixed'").first('n'),0);
 });

@@ -31,6 +31,22 @@ pub fn eligible(sub: &Value) -> bool {
 }
 
 pub fn matches(sub: &Value, filter: &Value) -> bool {
+    if let Some(wanted) = filter["engagement"].as_str() {
+        let e = &sub["engagement"];
+        let selected = match wanted {
+            "sunset_no_observed" => {
+                e["status"] == "sunset_eligible" && e["evidence"] == "no_observed_opens"
+            }
+            "sunset_proxy_only" => {
+                e["status"] == "sunset_eligible" && e["evidence"] == "proxy_only"
+            }
+            "sunset_ambiguous" => e["status"] == "sunset_eligible" && e["evidence"] == "ambiguous",
+            _ => e["status"] == wanted,
+        };
+        if !selected {
+            return false;
+        }
+    }
     let tags = sub["tags"]
         .as_array()
         .map(Vec::as_slice)
@@ -151,6 +167,7 @@ fn public_subscriber(value: &Value) -> Value {
         "status",
         "tags",
         "first_touch",
+        "engagement",
         "confirmed_at",
         "suppression_reason",
         "evidence_kind",
@@ -336,6 +353,8 @@ pub(crate) async fn legacy_opt_out(tx: &mut Tx<'_>, email: &str, at: i64) -> Res
 /// Erasure retains only the keyed address tombstone needed to block future mail.
 pub async fn erase_record(tx: &mut Tx<'_>, sub: &Value, version: u64) -> Res<()> {
     let id = req_str(sub, "id")?;
+    let purge=tx.env.d1("DB")?.prepare("DELETE FROM newsman_records WHERE kind IN ('open','click') AND json_extract(body,'$.subscriber_id')=?").bind(&[id.into()])?;
+    tx.before_writes(purge);
     for event in ["accepted", "confirmed"] {
         tx.delete("publisher_event", &format!("{event}_{id}"))?;
     }
@@ -598,6 +617,51 @@ pub(crate) fn escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+async fn sunset_apply(tx: &mut Tx<'_>, args: &Value) -> Res<Value> {
+    let ids: BTreeSet<&str> = args["ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if ids.is_empty() {
+        return Err(AppError::invalid("Select at least one reader to sunset."));
+    }
+    let profiles = crate::engagement::Profiles::load(tx, None).await?;
+    let (mut applied, mut skipped) = (Vec::new(), Vec::new());
+    for id in ids {
+        let Some(mut sub) = tx.get("subscriber", id).await? else {
+            skipped.push(id);
+            continue;
+        };
+        if !eligible(&sub) || profiles.for_reader(id)["status"] != "sunset_eligible" {
+            skipped.push(id);
+            continue;
+        }
+        // Observation inserts do not compete for the publication revision. Recheck them in
+        // the very same SQLite batch that suppresses the selected reader.
+        let guard=tx.env.d1("DB")?.prepare("UPDATE newsman_state SET revision=-1 WHERE id=1 AND EXISTS
+          (SELECT 1 FROM newsman_observations e JOIN newsman_tracked_deliveries d ON d.attempt_id=e.attempt_id
+           WHERE e.reader_id=?1 AND e.classification='verified' AND julianday(e.at)>=julianday(?2))")
+          .bind(&[id.into(),profiles.cutoff.as_str().into()])?;
+        tx.before_writes(guard);
+        sub["status"] = json!("suppressed");
+        sub["suppression_reason"] = json!("inactivity");
+        increment(&mut sub);
+        clear_challenge(&mut sub);
+        persist_subscriber(tx, &sub)?;
+        consent_event(
+            tx,
+            id,
+            "suppressed",
+            "operator",
+            Some("Reviewed inactivity sunset"),
+        )?;
+        applied.push(id);
+    }
+    Ok(json!({"applied":applied,"skipped":skipped}))
+}
+
 pub async fn run(tx: &mut Tx<'_>, name: &str, a: &Value) -> Res<Value> {
     match name {
         "reader_info" => {
@@ -621,10 +685,17 @@ pub async fn run(tx: &mut Tx<'_>, name: &str, a: &Value) -> Res<Value> {
         "reader_confirm" | "reader_unsubscribe" => consume(tx, a, name == "reader_confirm").await,
         "subscribers_list" | "segment_preview" => {
             let search = a["search"].as_str().unwrap_or("").trim().to_lowercase();
+            let profiles = crate::engagement::Profiles::for_filter(tx, &a["filter"]).await?;
             let docs = tx
                 .list("subscriber")
                 .await?
                 .into_iter()
+                .map(|mut sub| {
+                    if let Some(p) = &profiles {
+                        p.attach(&mut sub);
+                    }
+                    sub
+                })
                 .filter(|s| {
                     matches(s, &a["filter"])
                         && (search.is_empty()
@@ -642,9 +713,15 @@ pub async fn run(tx: &mut Tx<'_>, name: &str, a: &Value) -> Res<Value> {
             }
             Ok(out)
         }
-        "subscriber_get" => Ok(public_subscriber(
-            &tx.require("subscriber", req_str(a, "id")?).await?,
-        )),
+        "subscriber_get" => {
+            let id = req_str(a, "id")?;
+            let mut sub = tx.require("subscriber", id).await?;
+            crate::engagement::Profiles::load(tx, Some(id))
+                .await?
+                .attach(&mut sub);
+            Ok(public_subscriber(&sub))
+        }
+        "sunset_apply" => sunset_apply(tx, a).await,
         "subscriber_history" => {
             let id = req_str(a, "id")?;
             tx.require("subscriber", id).await?;

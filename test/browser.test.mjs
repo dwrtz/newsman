@@ -431,3 +431,44 @@ test("reader confirmation uses same-origin artwork, a deliberate button and a mo
   assert.equal((await submit).status(),410);
   await page.getByRole("link",{name:"Request a new link"}).waitFor();
 });
+
+test("media-kit rates, private CSV and selected sunsets are accessible in the console", async t => {
+  const runtime=await startRuntime();
+  t.after(()=>runtime.close());
+  const db=await runtime.mf.getD1Database("DB");
+  const insert=(kind,id,body)=>db.prepare("INSERT INTO newsman_records(kind,id,body) VALUES(?,?,?)").bind(kind,id,JSON.stringify({id,...body})).run();
+  const at=days=>new Date(Date.now()-days*86400000).toISOString();
+  for (const reader of ["proxy","direct","mixed","clickonly","quiet"]) {
+    await insert("subscriber",reader,{email:reader+"@example.test",status:"active",version:1,tags:[],first_touch:{}});
+    await insert("attempt","a_"+reader,{kind:"campaign",issue_id:"qa",subscriber_id:reader,state:"delivered",
+      tracking_version:1,open_tracking:true,click_tracking:true,delivered_at:at(1)});
+  }
+  for (const [reader,kind,classification] of [["proxy","open","proxy"],["direct","open","verified"],["mixed","open","proxy"],["mixed","click","verified"],["clickonly","click","verified"]]) {
+    await insert(kind,reader+kind,{issue_id:"qa",attempt_id:"a_"+reader,subscriber_id:reader,at:at(0.5),rule_version:1,classification});
+  }
+  const browser=await chromium.launch({executablePath:chromiumPath,headless:true,args:["--no-sandbox"]});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({acceptDownloads:true});
+  page.setDefaultTimeout(8000);
+  await page.goto(runtime.origin+"/#/overview");
+  const section=page.locator("section").filter({has:page.getByRole("heading",{name:"Audience · last 30 days",exact:true})});
+  for(const [label,percentage] of [["Total open rate","80%"],["Verified human open rate (estimate)","60%"],["Machine/proxy-only share","25%"]]){
+    assert.match(await section.getByRole("row").filter({has:page.getByRole("cell",{name:label,exact:true})}).innerText(),new RegExp(percentage));
+  }
+  await page.goto(runtime.origin+"/#/reports?issue_id=qa");
+  const downloaded=page.waitForEvent("download");
+  await page.getByRole("button",{name:"Export CSV"}).click();
+  const file=await downloaded;assert.equal(file.suggestedFilename(),"audience-metrics.csv");
+  for(const age of [100,80,70,60,50,40,30,20]){
+    await insert("attempt","old"+age,{kind:"campaign",issue_id:"old"+age,subscriber_id:"quiet",state:"delivered",
+      tracking_version:1,open_tracking:true,click_tracking:true,delivered_at:at(age)});
+  }
+  await page.goto(runtime.origin+"/#/audience");
+  await page.getByRole("link",{name:"Sunset review"}).click();
+  await page.getByRole("checkbox",{name:"Select quiet@example.test"}).check();
+  await page.getByRole("button",{name:"Review selected addresses"}).click();
+  await page.getByRole("button",{name:"Sunset selected addresses"}).click();
+  await page.getByRole("heading",{name:"0 matching readers"}).waitFor();
+  const call=await webClient(runtime.origin);
+  assert.equal((await call("subscriber_get",{id:"quiet"})).suppression_reason,"inactivity");
+});

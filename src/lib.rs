@@ -4,6 +4,7 @@ pub mod core;
 mod delivery;
 mod editorial;
 mod email_login;
+mod engagement;
 mod identity_ops;
 mod mcp;
 mod provider;
@@ -229,6 +230,9 @@ async fn route(mut req: Request, env: &Env) -> Res<Response> {
             return Ok(Response::error("Method not allowed", 405)?);
         }
         return provider::feedback(req, env).await;
+    }
+    if path.starts_with("/o/") {
+        return engagement::pixel(&req, env).await;
     }
     if path.starts_with("/r/") {
         return delivery::redirect(req, env).await;
