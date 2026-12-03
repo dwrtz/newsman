@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use wasm_bindgen::JsValue;
-use worker::{D1Database, Env};
+use worker::{D1Database, D1PreparedStatement, Env};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppError {
@@ -170,6 +170,7 @@ pub struct Tx<'a> {
     db: D1Database,
     pub revision: i64,
     writes: BTreeMap<(String, String), Option<Value>>,
+    before_writes: Vec<D1PreparedStatement>,
 }
 impl<'a> Tx<'a> {
     pub async fn begin(env: &'a Env, actor: Actor) -> Res<Self> {
@@ -187,6 +188,7 @@ impl<'a> Tx<'a> {
             db,
             revision,
             writes: BTreeMap::new(),
+            before_writes: Vec::new(),
         })
     }
     pub async fn get(&self, kind: &str, id: &str) -> Res<Option<Value>> {
@@ -286,11 +288,15 @@ impl<'a> Tx<'a> {
         self.writes.insert((kind.into(), id.into()), None);
         Ok(())
     }
+    pub fn before_writes(&mut self, statement: D1PreparedStatement) {
+        self.before_writes.push(statement);
+    }
     pub async fn commit(self) -> Res<()> {
-        if self.writes.is_empty() {
+        if self.writes.is_empty() && self.before_writes.is_empty() {
             return Ok(());
         }
         let mut batch=vec![self.db.prepare("UPDATE newsman_state SET revision=CASE WHEN revision=? THEN revision+1 ELSE -1 END WHERE id=1").bind(&[(self.revision as f64).into()])?];
+        batch.extend(self.before_writes);
         for ((kind, id), body) in self.writes {
             let stmt = if let Some(v) = body {
                 self.db.prepare("INSERT INTO newsman_records(kind,id,body) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body").bind(&[kind.into(),id.into(),v.to_string().into()])?

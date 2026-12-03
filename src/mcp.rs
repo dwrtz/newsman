@@ -326,7 +326,7 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        assert_eq!(tools(&endpoint("operator", &scope), VERSION).len(), 59);
+        assert_eq!(tools(&endpoint("operator", &scope), VERSION).len(), 60);
         assert_eq!(tools(&endpoint("reader", &[]), VERSION).len(), 5);
         assert!(
             tools(&endpoint("operator", &["send".into()]), VERSION)

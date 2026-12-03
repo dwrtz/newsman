@@ -1,3 +1,4 @@
+import { downloadPrivateFile } from "./tools.js";
 import {
   state,
   call,
@@ -143,6 +144,16 @@ function senderLabel(message) {
   return message.from_name ? `${message.from_name} <${message.from_address}>` : message.from_address;
 }
 
+const metricName = label => label.replaceAll("_", " ").replace(/^./, c => c.toUpperCase());
+function metricRows(metrics) {
+  return table(["Metric", "Value", "Count", "Denominator"], metrics.map(m =>
+    `<tr><td>${e(metricName(m.label))}</td><td>${e(m.value == null ? (m.unavailable_reason || "Unavailable") : m.value + (m.unit === "percent" ? "%" : " " + m.unit))}</td><td>${e(m.numerator ?? "—")}</td><td>${e(m.denominator ?? "—")}</td></tr>`));
+}
+async function exportCsv(args, name) {
+  const job = await call("export_create", { ...args, format: "csv" });
+  await downloadPrivateFile(job.result_asset_id, name);
+  toast("CSV downloaded.");
+}
 export async function overview() {
   const [dashboard, issues] = await Promise.all([
     call("dashboard_get"),
@@ -168,6 +179,11 @@ export async function overview() {
       head("Publishing desk", "Overview", createLink()) +
       feature +
       metricBand(dashboard.metrics) +
+      (dashboard.audience_windows || []).map(w => panel(
+        `Audience · last ${w.days} days`,
+        `<p class="hint">${e(dateTime(w.from, true))} – ${e(dateTime(w.to, true))} · Weighted by eligible deliveries</p>` + metricRows(w.metrics),
+        link("Edition report", href("reports") + "?" + new URLSearchParams({from:w.from,to:w.to}), "text-button")
+      )).join("") +
       `<div class="overview-bottom">${panel("Recent messages", issues.items.length ? itemRows(issues.items) : empty("No messages yet", "Start with a draft in the message editor."), can("issues_list") ? link("All messages", href("issues"), "text-button", "arrow") : "")}${panel("System checks", checks(dashboard.checks), can("health_get") ? link("Details", href("tools", "health_get"), "text-button") : "")}</div>`,
   };
 }
@@ -422,7 +438,7 @@ export async function audience(params) {
           ? link("Import audience", href("transfers"), "btn", "upload")
           : "",
       ) +
-      `<div class="toolbar">${searchBar(q, "Search subscribers", ["pending", "active", "unsubscribed", "held", "suppressed", "erased", "test_only"], s)}${tLink("segments_list", "Saved segments")}</div>` +
+      `<div class="toolbar">${searchBar(q, "Search subscribers", ["pending", "active", "unsubscribed", "held", "suppressed", "erased", "test_only"], s)}${link("Sunset review", href("sunset"), "text-button")}${tLink("segments_list", "Saved segments")}</div>` +
       panel(
         "Subscribers",
         res.items.length
@@ -436,6 +452,53 @@ export async function audience(params) {
             ),
       ),
     mount: bindFilter("audience"),
+  };
+}
+const engagementChoices = [
+  ["sunset_eligible", "All sunset candidates"], ["sunset_no_observed", "No observed opens"],
+  ["sunset_proxy_only", "Machine or proxy only"], ["sunset_ambiguous", "Ambiguous activity"],
+  ["verified", "Recently verified"], ["insufficient_history", "Insufficient measured history"],
+];
+export async function sunset(params) {
+  const selected = params.get("engagement") || "sunset_eligible";
+  const filter = { statuses: ["active"], engagement: selected };
+  const result = await call("segment_preview", { filter, limit: 25, cursor: optional(params.get("cursor")) });
+  const policy = state.settings?.settings;
+  const eligible = selected.startsWith("sunset_") && can("sunset_apply");
+  const action = can("export_create") && can("file_read") ? button("Export CSV", "sunset-export", "btn") : "";
+  const rows = result.items.map(r => {
+    const m = r.engagement;
+    const checkbox = eligible ? `<input type="checkbox" name="reader" value="${e(r.id)}" aria-label="Select ${e(r.email)}"> ` : "";
+    return `<tr><td>${checkbox}<a href="${href("audience",r.id)}">${e(r.email)}</a></td><td>${e(human(m.evidence))}</td><td>${e(m.delivered_editions)}</td><td>${e(dateTime(m.last_delivery_at,true))}</td><td>${e(dateTime(m.last_verified_open_at,true))}</td><td>${e(dateTime(m.last_verified_click_at,true))}</td></tr>`;
+  });
+  const actions = (eligible && rows.length ? button("Review selected addresses","review-sunset","btn") : "") +
+    (can("segment_create") ? button("Save as segment","save-engagement","btn") : "");
+  const first = result.items[0]?.engagement;
+  const days = first?.days ?? policy?.sunset_days, editions = first?.min_editions ?? policy?.sunset_min_editions;
+  return {
+    html: head("Sunset review", "Audience", action) +
+      `<section class="form-panel"><p>${days && editions ? `Review active addresses after ${e(days)} days without verified engagement and at least ${e(editions)} tracked editions delivered in that period.` : "Review active addresses using the publication’s inactivity policy."} Blocked images can hide genuine reads.</p><form id="engagement-filter">${field("engagement","Engagement",selected,{options:engagementChoices})}</form></section>` +
+      panel(`${result.estimated} matching readers`, (rows.length ? table(["Email","Evidence","Tracked editions","Last delivery","Last verified open","Last verified click"],rows) : empty("No matching readers")) + pagination("sunset",params,result), actions),
+    mount() {
+      document.querySelector("#engagement-filter select").onchange = event =>
+        okRoute(stdRoute("sunset",new URLSearchParams({engagement:event.target.value})));
+      act("sunset-export", () => exportCsv({kind:"sunset",filter},"audience-review.csv"));
+      act("save-engagement", async () => {
+        const title = engagementChoices.find(([key]) => key === selected)[1];
+        await call("segment_create",{name:title,filter});
+        toast("Audience segment saved.");
+      });
+      act("review-sunset", () => {
+        const ids=Array.from(document.querySelectorAll('input[name="reader"]:checked'),node=>node.value);
+        if (!ids.length) {toast("Select at least one address.");return;}
+        const addresses=result.items.filter(r=>ids.includes(r.id)).map(r=>e(r.email));
+        showModal("Review inactivity suppression", `<p>These addresses will be checked again before suppression.</p><ul>${addresses.map(v=>`<li>${v}</li>`).join("")}</ul>${button("Sunset selected addresses","apply-sunset","btn primary")}`);
+        act("apply-sunset",async () => {
+          const outcome=await call("sunset_apply",{ids});
+          closeModal();toast(`${outcome.applied.length} suppressed · ${outcome.skipped.length} skipped`);okRoute(location.hash);
+        });
+      });
+    }
   };
 }
 export async function person(id) {
@@ -459,6 +522,9 @@ export async function person(id) {
           ["Status", human(r.status)],
           ["Confirmed", dateTime(r.confirmed_at)],
           ["Consent source", r.evidence_kind || "—"],
+          ["Engagement", r.engagement ? human(r.engagement.status) : "—"],
+          ["Last verified open", dateTime(r.engagement?.last_verified_open_at)],
+          ["Last verified click", dateTime(r.engagement?.last_verified_click_at)],
           ["First campaign", r.first_touch?.utm_campaign || "—"],
           ["Suppression reason", r.suppression_reason || "—"],
         ]),
@@ -587,15 +653,15 @@ export async function reports(params) {
   });
   return {
     html:
-      head("Reports", "Publication") +
+      head("Reports", "Publication", kind === "edition" && can("export_create") && can("file_read") ? button("Export CSV", "edition-export", "btn") : "") +
       `<section class="form-panel"><form id="report-filters" class="form-grid columns">${field("kind", "Report", kind, { options: [["edition", "Messages"], "links", "acquisition", "cohort", "usage"] })}${field("issue_id", "Message ID (optional)", id)}${field("from", "From", timeInput(from), { type: "datetime-local", required: true })}${field("to", "Through", timeInput(to), { type: "datetime-local", required: true })}${formActions("Run report")}</form></section><div class="box-gap">${panel(
         "Results",
         result.items.length
           ? table(
-              ["Metric", "Value", "Unit", "Source"],
+              ["Metric", "Value", "Unit", "Count", "Denominator", "Source"],
               result.items.map(
                 (r) =>
-                  `<tr><td>${e(human(r.label))}</td><td>${e(r.value ?? r.unavailable_reason ?? "—")}</td><td>${e(r.unit)}</td><td>${e(r.source || "—")}</td></tr>`,
+                  `<tr><td>${e(metricName(r.label))}</td><td>${e(r.value ?? r.unavailable_reason ?? "—")}</td><td>${e(r.unit)}</td><td>${e(r.numerator ?? "—")}</td><td>${e(r.denominator ?? "—")}</td><td>${e(r.source || "—")}</td></tr>`,
               ),
             ) + pagination("reports", params, result)
           : empty(
@@ -604,6 +670,7 @@ export async function reports(params) {
             ),
       )}</div>`,
     mount() {
+      act("edition-export", () => exportCsv({kind,from,to,issue_id:optional(id)},"audience-metrics.csv"));
       submit("#report-filters", async (v) => {
         const p = new URLSearchParams({
           kind: v.kind,
@@ -689,7 +756,7 @@ export async function settings() {
           ? link("Operator allowlist", href("operators"), "btn", "shield")
           : "",
       ) +
-      `<section class="form-panel"><h2>Sender settings</h2><form id="settings-form" class="form-grid columns">${field("publication_name", "Publication name", s.publication_name, { required: true, help: "Readers see this name as the email sender." })}${field("time_zone", "Time zone", s.time_zone, { required: true })}${field("public_origin", "Public site origin", s.public_origin, { type: "url", required: true })}${field("from_address", "Sender address", s.from_address, { type: "email", required: true })}${field("reply_to", "Reply-to address", s.reply_to, { type: "email", required: true })}${field("consent_version", "Consent wording version", s.consent_version, { required: true })}${field("archive_lag_days", "Archive lag in days", s.archive_lag_days, { type: "number", min: 0, required: true })}${field("send_budget", "Send budget", s.send_budget, { type: "number", min: 0, required: true, help: "A budget of 0 pauses production sends." })}${field("postal_footer", "Postal footer", s.postal_footer, { rows: 2, wide: true })}${field("test_recipients", "Allowlisted test recipients", (s.test_recipients || []).join(", "), { wide: true, help: "Separate addresses with commas." })}<label class="bool wide"><input type="checkbox" name="click_tracking" ${s.click_tracking ? "checked" : ""}> Enable click tracking</label>${can("settings_update") ? formActions("Save settings") : ""}</form></section>`,
+      `<section class="form-panel"><h2>Sender settings</h2><form id="settings-form" class="form-grid columns">${field("publication_name", "Publication name", s.publication_name, { required: true, help: "Readers see this name as the email sender." })}${field("time_zone", "Time zone", s.time_zone, { required: true })}${field("public_origin", "Public site origin", s.public_origin, { type: "url", required: true })}${field("from_address", "Sender address", s.from_address, { type: "email", required: true })}${field("reply_to", "Reply-to address", s.reply_to, { type: "email", required: true })}${field("consent_version", "Consent wording version", s.consent_version, { required: true })}${field("archive_lag_days", "Archive lag in days", s.archive_lag_days, { type: "number", min: 0, required: true })}${field("send_budget", "Send budget", s.send_budget, { type: "number", min: 0, required: true, help: "A budget of 0 pauses production sends." })}${field("postal_footer", "Postal footer", s.postal_footer, { rows: 2, wide: true })}${field("test_recipients", "Allowlisted test recipients", (s.test_recipients || []).join(", "), { wide: true, help: "Separate addresses with commas." })}${field("sunset_days", "Sunset inactivity window (days)", s.sunset_days ?? 90, {type:"number",min:1,required:true})}${field("sunset_min_editions", "Minimum tracked editions delivered", s.sunset_min_editions ?? 8, {type:"number",min:1,required:true})}<label class="bool wide"><input type="checkbox" name="open_tracking" ${s.open_tracking ? "checked" : ""}> Enable first-party open tracking</label><label class="bool wide"><input type="checkbox" name="click_tracking" ${s.click_tracking ? "checked" : ""}> Enable click tracking</label>${can("settings_update") ? formActions("Save settings") : ""}</form></section>`,
     mount() {
       submit("#settings-form", async (v) => {
         await call("settings_update", {
@@ -700,6 +767,9 @@ export async function settings() {
             archive_lag_days: Number(v.archive_lag_days),
             send_budget: Number(v.send_budget),
             click_tracking: v.click_tracking === "on",
+            open_tracking: v.open_tracking === "on",
+            sunset_days: Number(v.sunset_days),
+            sunset_min_editions: Number(v.sunset_min_editions),
             test_recipients: v.test_recipients
               .split(",")
               .map((a) => a.trim())

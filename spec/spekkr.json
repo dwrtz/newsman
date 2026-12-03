@@ -2,7 +2,7 @@
   "spekkr": 1,
   "id": "dwrtz/newsman",
   "name": "newsman",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "kind": "web app",
   "author": {
     "id": "dwrtz",
@@ -106,6 +106,10 @@
     {
       "path": "evidence.md",
       "about": "Public signup behavior, static REA evidence and independent implementation choices."
+    },
+    {
+      "path": "engagement.md",
+      "about": "First-party measurement, classification evidence, media-kit denominators and reviewed inactivity sunsets."
     }
   ],
   "needs": {
@@ -138,6 +142,11 @@
     ]
   },
   "changelog": [
+    {
+      "version": "0.7.0",
+      "date": "2026-12-03",
+      "note": "First-party, opt-in open and click classification, edition and rolling media-kit reports, and operator-reviewed subscriber sunsets with private CSV export."
+    },
     {
       "version": "0.6.0",
       "date": "2026-11-25",

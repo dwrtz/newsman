@@ -260,6 +260,17 @@
     },
     "test_only": {
      "$ref": "#/$defs/bool"
+    },
+    "engagement": {
+     "type": "string",
+     "enum": [
+      "sunset_eligible",
+      "sunset_no_observed",
+      "sunset_proxy_only",
+      "sunset_ambiguous",
+      "insufficient_history",
+      "verified"
+     ]
     }
    },
    "required": [],
@@ -306,6 +317,19 @@
     },
     "send_budget": {
      "$ref": "#/$defs/count"
+    },
+    "open_tracking": {
+     "$ref": "#/$defs/bool"
+    },
+    "sunset_days": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 730
+    },
+    "sunset_min_editions": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 365
     }
    },
    "required": [
@@ -431,6 +455,9 @@
     },
     "evidence_kind": {
      "$ref": "#/$defs/code"
+    },
+    "engagement": {
+     "$ref": "#/$defs/reader_engagement"
     }
    },
    "required": [
@@ -721,6 +748,15 @@
     },
     "source": {
      "$ref": "#/$defs/code"
+    },
+    "numerator": {
+     "$ref": "#/$defs/count"
+    },
+    "from": {
+     "$ref": "#/$defs/timestamp"
+    },
+    "to": {
+     "$ref": "#/$defs/timestamp"
     }
    },
    "required": [
@@ -1111,6 +1147,77 @@
     "estimated_messages"
    ],
    "additionalProperties": false
+  },
+  "reader_engagement": {
+   "type": "object",
+   "properties": {
+    "status": {
+     "$ref": "#/$defs/code"
+    },
+    "evidence": {
+     "$ref": "#/$defs/code"
+    },
+    "delivered_editions": {
+     "$ref": "#/$defs/count"
+    },
+    "days": {
+     "$ref": "#/$defs/count"
+    },
+    "min_editions": {
+     "$ref": "#/$defs/count"
+    },
+    "first_tracked_at": {
+     "$ref": "#/$defs/timestamp"
+    },
+    "last_delivery_at": {
+     "$ref": "#/$defs/timestamp"
+    },
+    "last_verified_open_at": {
+     "$ref": "#/$defs/timestamp"
+    },
+    "last_verified_click_at": {
+     "$ref": "#/$defs/timestamp"
+    },
+    "last_pixel_at": {
+     "$ref": "#/$defs/timestamp"
+    }
+   },
+   "required": [
+    "status",
+    "evidence",
+    "delivered_editions",
+    "days",
+    "min_editions"
+   ],
+   "additionalProperties": false
+  },
+  "audience_window": {
+   "type": "object",
+   "properties": {
+    "days": {
+     "$ref": "#/$defs/count"
+    },
+    "from": {
+     "$ref": "#/$defs/timestamp"
+    },
+    "to": {
+     "$ref": "#/$defs/timestamp"
+    },
+    "metrics": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/metric"
+     },
+     "maxItems": 16
+    }
+   },
+   "required": [
+    "days",
+    "from",
+    "to",
+    "metrics"
+   ],
+   "additionalProperties": false
   }
  },
  "operations": [
@@ -1146,6 +1253,13 @@
      },
      "current_campaign_id": {
       "$ref": "#/$defs/id"
+     },
+     "audience_windows": {
+      "type": "array",
+      "items": {
+       "$ref": "#/$defs/audience_window"
+      },
+      "maxItems": 2
      }
     },
     "required": [
@@ -1518,7 +1632,7 @@
    "surface": "operator",
    "scope": "read",
    "mode": "query",
-   "description": "List or search audience with a filter and stable cursor.",
+   "description": "Page subscribers by status, search and engagement. Sunset filters return reviewed evidence and tracked-delivery counts.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -1694,6 +1808,58 @@
    },
    "outputSchema": {
     "$ref": "#/$defs/subscriber"
+   }
+  },
+  {
+   "name": "sunset_apply",
+   "view": "Audience",
+   "surface": "operator",
+   "scope": "write",
+   "mode": "command",
+   "description": "Recheck selected active readers against the current inactivity policy and suppress eligible addresses. Returns applied and skipped IDs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "key": {
+      "$ref": "#/$defs/key"
+     },
+     "ids": {
+      "type": "array",
+      "items": {
+       "$ref": "#/$defs/id"
+      },
+      "maxItems": 25
+     }
+    },
+    "required": [
+     "key",
+     "ids"
+    ],
+    "additionalProperties": false
+   },
+   "outputSchema": {
+    "type": "object",
+    "properties": {
+     "applied": {
+      "type": "array",
+      "items": {
+       "$ref": "#/$defs/id"
+      },
+      "maxItems": 25
+     },
+     "skipped": {
+      "type": "array",
+      "items": {
+       "$ref": "#/$defs/id"
+      },
+      "maxItems": 25
+     }
+    },
+    "required": [
+     "applied",
+     "skipped"
+    ],
+    "additionalProperties": false
    }
   },
   {
@@ -2767,7 +2933,7 @@
    "surface": "operator",
    "scope": "read",
    "mode": "query",
-   "description": "Page issue, link, acquisition or cohort metrics with window, units, labels and denominators.",
+   "description": "Edition delivery and measured engagement, links, acquisition, cohort or usage metrics with observation windows and denominators.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -2848,7 +3014,9 @@
        "cohort",
        "suppressions",
        "audit",
-       "migration_baseline"
+       "migration_baseline",
+       "edition",
+       "sunset"
       ]
      },
      "format": {
@@ -2869,6 +3037,9 @@
      },
      "to": {
       "$ref": "#/$defs/timestamp"
+     },
+     "issue_id": {
+      "$ref": "#/$defs/id"
      }
     },
     "required": [

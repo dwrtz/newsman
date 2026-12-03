@@ -213,6 +213,53 @@ const progress = (msg) => {
   const n = document.getElementById("transfer-progress");
   if (n) n.textContent = msg;
 };
+export async function downloadPrivateFile(id, filename = id) {
+  const pieces = [];
+  let next = 0,
+    size = 0,
+    total = 0,
+    expected = "";
+  do {
+    const chunk = await call("file_read", {
+      id,
+      offset: next,
+      length: 49152,
+    });
+    if (
+      chunk.offset !== next ||
+      chunk.size > 25 * 1024 * 1024 ||
+      (expected && (chunk.sha256 !== expected || size !== chunk.size))
+    )
+      throw new Error("The file changed during download.");
+    size = chunk.size;
+    expected = chunk.sha256;
+    const part = fromBase64(chunk.base64 || "");
+    pieces.push(part);
+    total += part.length;
+    next = chunk.next_offset;
+    if (
+      total > size ||
+      (next != null && (part.length === 0 || next !== total))
+    )
+      throw new Error("Invalid file chunk.");
+    progress(
+      `Downloaded ${total.toLocaleString()} of ${size.toLocaleString()} bytes.`,
+    );
+  } while (next != null);
+  const file = new Blob(pieces);
+  if (
+    total !== size ||
+    (await hash(await file.arrayBuffer())) !== expected
+  )
+    throw new Error("The downloaded file failed verification.");
+  const url = URL.createObjectURL(file),
+    a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function fSubmit(id, handler) {
   const f = document.getElementById(id);
   if (!f) return;
@@ -300,51 +347,7 @@ export function transfers() {
           );
       });
       fSubmit("download", async (data, result) => {
-        const id = data.get("id"),
-          pieces = [];
-        let next = 0,
-          size = 0,
-          total = 0,
-          expected = "";
-        do {
-          const chunk = await call("file_read", {
-            id,
-            offset: next,
-            length: 49152,
-          });
-          if (
-            chunk.offset !== next ||
-            chunk.size > 25 * 1024 * 1024 ||
-            (expected && (chunk.sha256 !== expected || size !== chunk.size))
-          )
-            throw new Error("The file changed during download.");
-          size = chunk.size;
-          expected = chunk.sha256;
-          const part = fromBase64(chunk.base64 || "");
-          pieces.push(part);
-          total += part.length;
-          next = chunk.next_offset;
-          if (
-            total > size ||
-            (next != null && (part.length === 0 || next !== total))
-          )
-            throw new Error("Invalid file chunk.");
-          progress(
-            `Downloaded ${total.toLocaleString()} of ${size.toLocaleString()} bytes.`,
-          );
-        } while (next != null);
-        const file = new Blob(pieces);
-        if (
-          total !== size ||
-          (await hash(await file.arrayBuffer())) !== expected
-        )
-          throw new Error("The downloaded file failed verification.");
-        const url = URL.createObjectURL(file),
-          a = document.createElement("a");
-        a.href = url;
-        a.download = id;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        await downloadPrivateFile(data.get("id"));
         result.textContent = "Download verified.";
         progress("");
       });

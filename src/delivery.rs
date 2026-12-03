@@ -3,8 +3,8 @@ use crate::audience;
 use crate::core::{
     Actor, AppError, Res, Tx, expect_version, local, now, page_values, req_str, sha256, uid,
 };
-use crate::editorial;
 use crate::provider::{self, Feedback, Mail, Submission};
+use crate::{editorial, engagement};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -98,15 +98,19 @@ fn attempt_out(v: &Value) -> Value {
     )
 }
 async fn accepted_ids(tx: &Tx<'_>, filter: &Value) -> Res<(Vec<String>, usize)> {
+    let profiles = engagement::Profiles::for_filter(tx, filter).await?;
     let mut selected = Vec::new();
     let mut excluded = 0;
     let mut after = String::new();
     loop {
-        let page = tx.page("subscriber", &after, 500).await?;
+        let mut page = tx.page("subscriber", &after, 500).await?;
         if page.is_empty() {
             break;
         }
-        for sub in &page {
+        for sub in &mut page {
+            if let Some(p) = &profiles {
+                p.attach(sub);
+            }
             if audience::matches(sub, filter) {
                 if audience::eligible(sub) {
                     selected.push(req_str(sub, "id")?.to_owned())
@@ -339,7 +343,7 @@ async fn test_send(tx: &mut Tx<'_>, input: &Value) -> Res<Value> {
     let id = uid("test");
     let job = json!({"id":id,"version":1,"kind":"test","state":"queued","counts":[],"owner":tx.actor.id,"scope":"send"});
     tx.put("job", &id, job.clone())?;
-    tx.put("mail_queue",&id,json!({"id":id,"kind":"test","subscriber_id":id,"state":"queued","created_at":now(),
+    tx.put("mail_queue",&id,json!({"id":id,"kind":"test","subscriber_id":id,"issue_id":input["issue_id"],"open_tracking":settings["open_tracking"],"click_tracking":settings["click_tracking"],"public_origin":settings["public_origin"],"state":"queued","created_at":now(),
         "subject":format!("[Test] {}",req_str(&rendered,"subject")?),"html":rendered["html"],"text":rendered["plain_text"],
         "from_name":rendered["from_name"],"from_address":rendered["from_address"],"reply_to":rendered["reply_to"],"recipient":canonical,"version":1}))?;
     Ok(job_out(&job))
@@ -661,7 +665,7 @@ pub async fn redirect(req: Request, env: &Env) -> Res<Response> {
     if !bool::from(token.as_bytes().ct_eq(parts[3].as_bytes())) {
         return Ok(Response::error("Link unavailable", 404)?);
     }
-    let mut tx = Tx::begin(env, Actor::system()).await?;
+    let tx = Tx::begin(env, Actor::system()).await?;
     let link = tx.require("link", parts[2]).await?;
     let attempt = tx.require("attempt", parts[1]).await?;
     if attempt["issue_id"] != link["issue_id"] {
@@ -672,11 +676,13 @@ pub async fn redirect(req: Request, env: &Env) -> Res<Response> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(AppError::invalid("Invalid stored destination"));
     }
-    let id = uid("click");
-    tx.put("click",&id,json!({"id":id,"issue_id":link["issue_id"],"link_id":link["id"],"subscriber_id":attempt["subscriber_id"],
-        "campaign_id":attempt["campaign_id"],"purpose":link["purpose"],"at":now()}))?;
-    // Analytics failures cannot break a published URL. Only the already-validated destination is used.
-    let _ = tx.commit().await;
+    // Redirection still succeeds during analytics outages.
+    if engagement::record(&req, env, &attempt, Some(&link))
+        .await
+        .is_err()
+    {
+        worker::console_error!("Could not persist a redirect observation");
+    }
     let mut res = Response::empty()?.with_status(302);
     res.headers_mut().set("Location", url.as_str())?;
     res.headers_mut()
@@ -700,10 +706,45 @@ fn footer(body: &str, link: &str) -> String {
     }
 }
 
-async fn build_mail(tx: &mut Tx<'_>, a: &Value, submit_id: &str) -> Res<Option<Mail>> {
-    let source = req_str(a, "kind")?;
+async fn track_bodies(
+    tx: &mut Tx<'_>,
+    a: &mut Value,
+    settings: &Value,
+    html: &str,
+    text: &str,
+    secret: &str,
+) -> Res<(String, String)> {
+    let origin = req_str(settings, "public_origin")?;
+    let (mut html, text, links) = if settings["click_tracking"] == true {
+        message_links(
+            html,
+            text,
+            origin,
+            req_str(a, "issue_id")?,
+            req_str(a, "id")?,
+            secret,
+        )?
+    } else {
+        (html.to_owned(), text.to_owned(), Vec::new())
+    };
+    for link in links {
+        let id = req_str(&link, "id")?.to_owned();
+        tx.put("link", &id, link)?;
+    }
+    if settings["open_tracking"] == true {
+        html = engagement::add_pixel(&html, origin, secret, req_str(a, "id")?);
+    }
+    a["tracking_version"] = json!(1);
+    a["tracking_started_at"] = json!(now());
+    a["open_tracking"] = json!(settings["open_tracking"] == true);
+    a["click_tracking"] = json!(settings["click_tracking"] == true);
+    Ok((html, text))
+}
+
+async fn build_mail(tx: &mut Tx<'_>, a: &mut Value, submit_id: &str) -> Res<Option<Mail>> {
+    let source = req_str(a, "kind")?.to_owned();
     let subscriber_id = req_str(a, "subscriber_id")?;
-    if matches!(source, "campaign" | "welcome_issue") {
+    if matches!(source.as_str(), "campaign" | "welcome_issue") {
         let Some(sub) = tx.get("subscriber", subscriber_id).await? else {
             return Ok(None);
         };
@@ -739,22 +780,7 @@ async fn build_mail(tx: &mut Tx<'_>, a: &Value, submit_id: &str) -> Res<Option<M
         );
         let html = req_str(rendered, "html")?;
         let text = req_str(rendered, "plain_text")?;
-        let (html, text, links) = if settings["click_tracking"] == true {
-            message_links(
-                html,
-                text,
-                origin,
-                req_str(a, "issue_id")?,
-                req_str(a, "id")?,
-                &secret,
-            )?
-        } else {
-            (html.to_owned(), text.to_owned(), Vec::new())
-        };
-        for link in links {
-            let id = req_str(&link, "id")?.to_owned();
-            tx.put("link", &id, link)?;
-        }
+        let (html, text) = track_bodies(tx, a, settings, html, text, &secret).await?;
         return Ok(Some(Mail {
             from: provider::sender_mailbox(
                 rendered["from_name"]
@@ -802,6 +828,11 @@ async fn build_mail(tx: &mut Tx<'_>, a: &Value, submit_id: &str) -> Res<Option<M
     };
     let mut text = req_str(&q, "text")?.to_owned();
     let mut html = req_str(&q, "html")?.to_owned();
+    if source == "test" && q["issue_id"].is_string() {
+        a["issue_id"] = q["issue_id"].clone();
+        (html, text) =
+            track_bodies(tx, a, &q, &html, &text, &audience::proof_secret(tx.env)?).await?;
+    }
     let mut unsubscribe = None;
     if source == "test"
         && let Some(sub) = audience::lookup(tx, &recipient).await?
@@ -1058,7 +1089,7 @@ async fn next_submission(env: &Env, quota: &Value) -> Res<Work> {
     let mail = if duplicate {
         None
     } else {
-        build_mail(&mut tx, &a, &submit_id).await?
+        build_mail(&mut tx, &mut a, &submit_id).await?
     };
     let Some(mail) = mail else {
         a["state"] = json!("skipped");
