@@ -6,6 +6,7 @@ mod editorial;
 mod email_login;
 mod engagement;
 mod identity_ops;
+mod illustrated;
 mod mcp;
 mod provider;
 mod publisher;

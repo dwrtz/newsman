@@ -229,7 +229,15 @@ fn scrub(input: &str, template: bool) -> String {
         .url_schemes(["http", "https", "mailto"].into_iter().collect())
         .link_rel(Some("noopener noreferrer"))
         .add_tag_attributes("a", &["data-purpose"])
+        .add_tag_attributes("div", &["data-newsman-layout"])
+        .add_generic_attributes(&["data-newsman-role"])
         .attribute_filter(|tag, name, value| {
+            if name == "data-newsman-layout" && value != crate::illustrated::LAYOUT {
+                return None;
+            }
+            if name == "data-newsman-role" && crate::illustrated::style(tag, value).is_none() {
+                return None;
+            }
             if tag == "a" && name == "data-purpose" && !matches!(value, "editorial" | "sponsor") {
                 return None;
             }
@@ -254,7 +262,7 @@ fn scrub(input: &str, template: bool) -> String {
     cleaner.clean(input).to_string()
 }
 
-fn escape(s: &str) -> String {
+pub(super) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -704,20 +712,35 @@ fn render_snapshot(issue: &Value, prefs: &Value, hero: Option<&str>) -> Res<Valu
         plain = substitutions(req_str(template, "plain_text")?, title, publication, &plain);
     }
     let preheader = draft["preheader"].as_str().unwrap_or("");
-    if !preheader.is_empty() {
-        html = format!(
-            "<div style=\"display:none;max-height:0;overflow:hidden;mso-hide:all\" aria-hidden=\"true\">{}</div>{html}",
+    let preheader_html = if preheader.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div style=\"display:none;max-height:0;overflow:hidden;mso-hide:all\" aria-hidden=\"true\">{}</div>",
             escape(preheader)
-        );
-    }
+        )
+    };
     let mut warnings = vec![];
     let footer = prefs["postal_footer"].as_str().unwrap_or("");
     if footer.trim().is_empty() {
         warnings.push("Add a postal footer before live dispatch.");
     } else {
-        html.push_str(&format!("<hr><p>{}</p>", escape(footer)));
         plain.push_str(&format!("\n\n{footer}"));
     }
+    html = match crate::illustrated::render(
+        &html,
+        req_str(draft, "subject")?,
+        &preheader_html,
+        footer,
+    )? {
+        Some(styled) => styled,
+        None => {
+            if !footer.trim().is_empty() {
+                html.push_str(&format!("<hr><p>{}</p>", escape(footer)));
+            }
+            format!("{preheader_html}{html}")
+        }
+    };
     if html.chars().count() > 262144
         || plain.chars().count() > 131072
         || html.len() + plain.len() > MAX_SNAPSHOT
@@ -1140,6 +1163,37 @@ mod tests {
                 && !content.contains("href=\"/relative")
         );
         assert!(!content.contains("<script"));
+    }
+
+    #[test]
+    fn illustrated_layout_renders_only_the_versioned_roles() {
+        let prefs = json!({"publication_name":"Test","from_address":"news@example.org","reply_to":"editor@example.org","postal_footer":"Unit 1\nMain Street"});
+        let body = r#"<div data-newsman-layout="illustrated-v1"><h1 data-newsman-role="title" style="color:red">An issue</h1><p data-newsman-role="not-defined">Copy</p><img data-newsman-role="engraving" src="https://example.org/art.png" alt="Drawing"><p data-newsman-role="engraving">More copy</p></div>"#;
+        let draft = normalize_draft(&json!({"title":"Issue","subject":"Issue & cover","preheader":"A preview","plain_text":"The issue","html":body})).unwrap();
+        let rendered = render_snapshot(&json!({"draft":draft}), &prefs, None).unwrap();
+        let html = rendered["html"].as_str().unwrap();
+        assert!(html.starts_with("<!doctype html>") && html.contains("prefers-color-scheme:dark"));
+        assert!(html.contains(r#"<h1 class="nm-title" style="margin:0 0 13px"#));
+        assert!(html.contains(r#"class="nm-engraving""#) && html.contains(r#"alt="Drawing""#));
+        assert!(
+            html.contains("<title>Issue &amp; cover</title>")
+                && html.contains("Unit 1<br>Main Street")
+        );
+        assert!(
+            !html.contains("color:red")
+                && !html.contains("not-defined")
+                && !html.contains("data-newsman-")
+        );
+        assert_eq!(html.matches("A preview").count(), 1);
+        assert_eq!(html.matches("Main Street").count(), 1);
+        assert_eq!(rendered["plain_text"], "The issue\n\nUnit 1\nMain Street");
+
+        let draft = normalize_draft(&json!({"title":"Issue","subject":"Issue","preheader":"A preview","plain_text":"The issue","html":"<p>Legacy markup</p>"})).unwrap();
+        let original = render_snapshot(&json!({"draft":draft}), &prefs, None).unwrap();
+        assert_eq!(
+            original["html"],
+            "<div style=\"display:none;max-height:0;overflow:hidden;mso-hide:all\" aria-hidden=\"true\">A preview</div><p>Legacy markup</p><hr><p>Unit 1\nMain Street</p>"
+        );
     }
     #[test]
     fn template_body_slot_is_only_allowed_in_text() {
