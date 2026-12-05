@@ -30,6 +30,13 @@ For example, a remote assistant can create a draft with `issue_create`, inspect 
 
 ![The MCP connections screen of a running newsman installation](spec/shots/mcp.png)
 
+For an illustrated email with responsive type and light and dark colors, wrap the draft HTML in
+<code>&lt;div data-newsman-layout="illustrated-v1"&gt;…&lt;/div&gt;</code>. Give each element a supported
+`data-newsman-role`, such as `title` on an `h1`, `body` on a paragraph, or `engraving` on an image with
+a recipient-accessible HTTPS URL and descriptive alt text. Newsman supplies the presentation and postal
+footer when it renders the revision. The [role list](src/illustrated.rs) includes the masthead, sections,
+briefs, and source links.
+
 ## Host your own instance
 
 The Rust application compiles to WebAssembly. Cloudflare serves its HTML, CSS and JavaScript console, stores application records in D1 and private files in R2, and runs background delivery and import work. Operators can use verified inbox codes or Cloudflare Access. In the email-code profile, both MCP endpoints require a grant from an approved operator. Each deployment has its own verified identities, audience and sender configuration. [Deployment and SES setup](docs/self-host.md) · [Import and migration](spec/migration.md)
