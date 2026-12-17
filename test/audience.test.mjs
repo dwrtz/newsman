@@ -209,3 +209,51 @@ test('publisher signup accepts a Meta leadgen id, a UUID, or null and rejects a 
   assert.equal(numbered.status, 422);
   assert.equal((await db.prepare("SELECT count(*) n FROM newsman_records WHERE kind='subscriber' AND json_extract(body,'$.email')='bad-ref@example.test'").first()).n, 0);
 });
+
+test('confirmation reminder delay is configurable and falls back to 48 hours', async t => {
+  const secret = 'publication-integration-local-fixture-only';
+  const delayFor = async (bindings, email) => {
+    const {mf, origin, close} = await startRuntime({bindings:{PUBLISHER_INTEGRATION_KEY:secret, CONFIRMATION_REMINDER_ENABLED:'true', ...bindings}});
+    try {
+      const db = await mf.getD1Database('DB');
+      const res = await fetch(origin+'/integrations/publisher/subscribe', {
+        method:'POST', headers:{Authorization:'Bearer '+secret,'Content-Type':'application/json'},
+        body:JSON.stringify({email, signup_id:key()})
+      });
+      const {receipt} = await res.json();
+      const sub = JSON.parse((await db.prepare("SELECT body FROM newsman_records WHERE kind='subscriber' AND id=?").bind(receipt.id).first()).body);
+      return (sub.reminder_due_s - sub.last_challenge_at) / 3600;
+    } finally { await close(); }
+  };
+  assert.equal(await delayFor({}, 'delay-default@example.test'), 48);
+  assert.equal(await delayFor({CONFIRMATION_REMINDER_DELAY_HOURS:'4'}, 'delay-four@example.test'), 4);
+  assert.equal(await delayFor({CONFIRMATION_REMINDER_DELAY_HOURS:'1'}, 'delay-one@example.test'), 1);
+  assert.equal(await delayFor({CONFIRMATION_REMINDER_DELAY_HOURS:'720'}, 'delay-max@example.test'), 720);
+  for (const [i, bad] of ['0', '-3', '2.5', '721', 'soon', ''].entries()) {
+    assert.equal(await delayFor({CONFIRMATION_REMINDER_DELAY_HOURS:bad}, `delay-bad-${i}@example.test`), 48, `invalid value ${JSON.stringify(bad)}`);
+  }
+});
+
+test('a repeat signup keeps the stored reminder time and the subscriber still gets only one reminder', async t => {
+  const secret = 'publication-integration-local-fixture-only';
+  const {mf, origin, close} = await startRuntime({bindings:{PUBLISHER_INTEGRATION_KEY:secret, CONFIRMATION_REMINDER_ENABLED:'true', CONFIRMATION_REMINDER_DELAY_HOURS:'4'}});
+  t.after(close);
+  const db = await mf.getD1Database('DB');
+  const send = async body => (await fetch(origin+'/integrations/publisher/subscribe', {
+    method:'POST', headers:{Authorization:'Bearer '+secret,'Content-Type':'application/json'}, body:JSON.stringify(body)
+  })).json();
+  const email = 'delay-repeat@example.test';
+  const {receipt} = await send({email, signup_id:key()});
+  const subscriber = async () => JSON.parse((await db.prepare("SELECT body FROM newsman_records WHERE kind='subscriber' AND id=?").bind(receipt.id).first()).body);
+  const before = await subscriber();
+  assert.equal(before.reminder_due_s - before.last_challenge_at, 4*3600);
+  const tick = async () => (await mf.getWorker()).scheduled();
+  await db.prepare("UPDATE newsman_records SET body=json_set(body,'$.reminder_due_s',?) WHERE kind='subscriber' AND id=?").bind(Math.floor(Date.now()/1000)-1, receipt.id).run();
+  await tick(); await tick(); await tick();
+  const mail = (await db.prepare("SELECT body FROM newsman_records WHERE kind='mail_queue' AND json_extract(body,'$.subscriber_id')=?").bind(receipt.id).all()).results.map(r=>JSON.parse(r.body));
+  assert.equal(mail.length, 2);
+  assert.equal(mail.filter(m=>/Reminder/.test(m.subject)).length, 1);
+  const after = await subscriber();
+  assert.equal(after.reminder_sent, true);
+  assert.equal(after.reminder_due_s, undefined);
+});
