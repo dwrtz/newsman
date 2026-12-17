@@ -50,7 +50,7 @@ Keep D1 backups, private R2 data, and keys in the installation owner's account. 
 
 ### Reader reminders and a separate publication website
 
-Apply `migrations/0003_confirmation_reminders.sql` and set `CONFIRMATION_REMINDER_ENABLED=true` to send one confirmation reminder after 48 hours. The existing minute schedule processes it. New reader requests start the clock. The link in the reminder expires after 24 hours.
+Apply `migrations/0003_confirmation_reminders.sql` and set `CONFIRMATION_REMINDER_ENABLED=true` to send one confirmation reminder after 48 hours by default. To change the delay, set `CONFIRMATION_REMINDER_DELAY_HOURS` to a whole number of hours from 1 to 720 (for example `4`); an unset or invalid value keeps 48 hours. Each subscriber still receives at most one reminder, and a changed delay applies only to new signups, because reminders already scheduled keep their stored time. The existing minute schedule processes it. New reader requests start the clock. The link in the reminder expires after 24 hours.
 
 For a publication that already operates a signup form, set `NEWSMAN_PUBLISHER_INTEGRATION=yes` when generating the deployment and provision the same dedicated, random 32-byte secret named `PUBLISHER_INTEGRATION_KEY` in Newsman and the form backend. Connect the backend to the Newsman Worker with a service binding. Keep privacy decisions and advertising credentials in the publication backend. The optional API and its event acknowledgements are described in the [access specification](../spec/access.md).
 

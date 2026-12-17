@@ -6,7 +6,8 @@ use sha2::Sha256;
 const CAMPAIGN_KEYS: [&str; 4] = ["utm_source", "utm_medium", "utm_campaign", "utm_content"];
 const PROOF_TTL_SECONDS: i64 = 24 * 3600;
 const RESEND_SECONDS: i64 = 120;
-const REMINDER_DELAY: i64 = 48 * 3600;
+const DEFAULT_REMINDER_DELAY_HOURS: i64 = 48;
+const MAX_REMINDER_DELAY_HOURS: i64 = 30 * 24;
 
 pub fn email_key(email: &str) -> Option<String> {
     let email = email.trim();
@@ -457,10 +458,21 @@ pub(crate) async fn signup(
         && sub["reminder_sent"] != true
         && sub["reminder_due_s"].is_null()
     {
-        sub["reminder_due_s"] = json!(t + REMINDER_DELAY);
+        sub["reminder_due_s"] = json!(t + reminder_delay(tx.env));
     }
     queue_confirmation(tx, &mut sub, t, count + 1, false).await?;
     Ok(check_inbox())
+}
+
+/// Seconds after a new pending signup before its single confirmation reminder.
+/// `CONFIRMATION_REMINDER_DELAY_HOURS` accepts a whole number of hours from 1 to 720.
+/// An unset, blank or invalid value keeps the 48-hour default.
+fn reminder_delay(env: &Env) -> i64 {
+    let hours = conf(env, "CONFIRMATION_REMINDER_DELAY_HOURS")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|h| (1..=MAX_REMINDER_DELAY_HOURS).contains(h))
+        .unwrap_or(DEFAULT_REMINDER_DELAY_HOURS);
+    hours * 3600
 }
 
 fn reminder_enabled(env: &Env) -> bool {
