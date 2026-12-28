@@ -8,12 +8,14 @@ use crate::{editorial, engagement};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use worker::{Env, Request, Response};
+use std::time::Duration as StdDuration;
+use worker::{Delay, Env, Request, Response};
 
 const CHUNK_SIZE: usize = 128;
 const PLAN_TTL_MIN: i64 = 20;
 const MAX_PER_TICK: usize = 12;
 const FENCE_SECONDS: i64 = 300;
+const WRITE_RETRIES: usize = 6;
 
 #[derive(serde::Deserialize)]
 struct StoredRecord {
@@ -76,6 +78,27 @@ fn bump(v: &mut Value) {
 }
 fn hash_json(v: &Value) -> Res<String> {
     Ok(sha256(&serde_json::to_vec(v)?))
+}
+
+/// Restart a local D1 write from current state after another commit wins the revision.
+/// Callers must not wrap provider submission: a lost SES response stays unknown.
+async fn retry_concurrent_update<T, F, Fut>(mut op: F) -> Res<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Res<T>>,
+{
+    let mut delay_ms = 10;
+    for attempt in 1..=WRITE_RETRIES {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(error) if error.code == "concurrent_update" && attempt < WRITE_RETRIES => {
+                Delay::from(StdDuration::from_millis(delay_ms)).await;
+                delay_ms = (delay_ms * 2).min(160);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
 }
 pub async fn dispatch(tx: &Tx<'_>) -> Res<Value> {
     Ok(tx
@@ -1170,7 +1193,7 @@ async fn finish(env: &Env, id: &str, mail: &Mail, outcome: &Submission) -> Res<(
 }
 
 pub async fn tick(env: &Env) -> Res<()> {
-    discover(env).await?;
+    retry_concurrent_update(|| discover(env)).await?;
     let tx = Tx::begin(env, Actor::system()).await?;
     let paused = dispatch(&tx).await?["paused"] != false;
     if tx.get("import_guard", "active").await?.is_some()
@@ -1184,7 +1207,7 @@ pub async fn tick(env: &Env) -> Res<()> {
     let quota = provider::quota(env).await?;
     let mut dispatched = 0;
     for _ in 0..MAX_PER_TICK {
-        let (id, mail) = match next_submission(env, &quota).await? {
+        let (id, mail) = match retry_concurrent_update(|| next_submission(env, &quota)).await? {
             Work::Idle => break,
             Work::Skipped => {
                 dispatched += 1;
@@ -1198,19 +1221,11 @@ pub async fn tick(env: &Env) -> Res<()> {
             provider::submit(env, &mail).await
         };
         // A persistence conflict repeats only the local result write, never the provider submission.
-        let mut saved = false;
-        for _ in 0..3 {
-            match finish(env, &id, &mail, &result).await {
-                Ok(()) => {
-                    saved = true;
-                    break;
-                }
-                Err(e) if e.code == "concurrent_update" => (),
-                Err(e) => return Err(e),
+        if let Err(error) = retry_concurrent_update(|| finish(env, &id, &mail, &result)).await {
+            if error.code == "concurrent_update" {
+                return Err(conflict("The provider outcome is pending reconciliation"));
             }
-        }
-        if !saved {
-            return Err(conflict("The provider outcome is pending reconciliation"));
+            return Err(error);
         }
         dispatched += 1;
     }

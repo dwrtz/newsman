@@ -33,6 +33,7 @@ Use one optional source bundle with an explicitly supplied canonical URL and rel
 | Scenario | Expected outcome |
 | --- | --- |
 | Concurrent commits, retried queue notification or overlapping schedule ticks | One campaign receipt and one persisted submission fence for each unique eligible recipient. |
+| Delivery tick contends with a concurrent feedback or operator write | Retry the local write and continue the batch. Each eligible recipient is submitted once. |
 | SES accepts a request but the response is lost | An uncertain attempt remains held until signed provider evidence or deliberate operator resolution. |
 | Opt-out after scheduling, before provider submission | The final send boundary excludes that recipient. |
 | Opt-out after the provider boundary | The prior submission may finish. Subsequent submissions are blocked. |

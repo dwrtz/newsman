@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { startRuntime, webClient } from '../scripts/runtime.mjs';
 
 const command = (call, name, args) => call(name, { key: randomUUID(), ...args });
@@ -43,6 +44,71 @@ test('SNS can redeliver a signed notification after database contention', async 
   assert.deepEqual(replays.map(response => response.status), [200, 200, 200]);
   assert.equal(await countReceipts(), 1);
   assert.equal(await db.prepare('SELECT revision FROM newsman_state WHERE id=1').first('revision'), 1);
+});
+
+test('a delivery batch continues after concurrent writes and never resubmits a recipient', async t => {
+  const runtime = await startRuntime();
+  t.after(() => runtime.close());
+  const db = await runtime.mf.getD1Database('DB');
+  const call = await webClient(runtime.origin);
+  const original = await call('settings_get');
+  await command(call, 'settings_update', {
+    expected_version: original.version,
+    settings: {...original.settings, postal_footer: 'Synthetic publication address', send_budget: 50},
+  });
+  const current = await call('health_get');
+  await command(call, 'dispatch_set', { expected_version: current.version, paused: false, reason: 'Concurrent write exercise' });
+  for (let i = 0; i < 15; i++) {
+    const id = 'batch_' + String(i).padStart(2, '0');
+    await insert(db, 'subscriber', {id, email: id+'@example.test', status:'active', version:1, first_touch:{}, tags:[], consent_epoch:1});
+  }
+  const issue = await command(call, 'issue_create', {draft:{
+    title:'Batch', subject:'Concurrent delivery', preheader:'', html:'<p>Hello</p>', plain_text:'Hello',
+  }});
+  const plan = await command(call, 'send_prepare', {issue_id: issue.id, issue_version: issue.version, audience: {}});
+  assert.equal(plan.cost.estimated_messages, 15);
+  const campaign = await command(call, 'send_commit', {plan_id: plan.id, plan_digest: plan.digest});
+  const uniqueCaptures = async () => {
+    const mail = await captures(db);
+    const recipients = mail.map(item => item.to);
+    assert.equal(new Set(recipients).size, recipients.length);
+    return recipients;
+  };
+  const accepted = async () => (await db.prepare(
+    "SELECT COUNT(*) AS n FROM newsman_records WHERE kind='attempt' AND json_extract(body,'$.campaign_id')=? AND json_extract(body,'$.state') IN ('accepted','delivered')"
+  ).bind(campaign.id).first('n'));
+
+  // Fail every scheduler write after the first capture, matching an SNS feedback commit that wins the revision.
+  await db.prepare(`CREATE TRIGGER competing_write_after_first_capture BEFORE UPDATE OF revision ON newsman_state
+    WHEN (SELECT COUNT(*) FROM newsman_records WHERE kind='capture') >= 1
+    BEGIN SELECT RAISE(ABORT, 'CHECK constraint failed: revision >= 0'); END`).run();
+  const worker = await runtime.mf.getWorker();
+  const pending = worker.scheduled({ cron: '* * * * *', scheduledTime: new Date() });
+  const started = Date.now();
+  while ((await captures(db)).length < 1) {
+    if (Date.now() - started > 5000) throw new Error('The first recipient was not captured');
+    await delay(10);
+  }
+  assert.equal((await uniqueCaptures()).length, 1);
+  await delay(40);
+  await db.prepare('DROP TRIGGER competing_write_after_first_capture').run();
+  assert.equal((await pending).outcome, 'ok');
+  const continued = await uniqueCaptures();
+  assert.ok(continued.length >= 12, 'the tick should finish its batch after the competing write clears');
+  assert.equal(await accepted(), continued.length);
+
+  await db.prepare(`CREATE TRIGGER competing_write_after_first_capture BEFORE UPDATE OF revision ON newsman_state
+    WHEN (SELECT COUNT(*) FROM newsman_records WHERE kind='capture') >= 1
+    BEGIN SELECT RAISE(ABORT, 'CHECK constraint failed: revision >= 0'); END`).run();
+  await wake(runtime.mf);
+  const held = await uniqueCaptures();
+  assert.equal(held.length, continued.length);
+  await db.prepare('DROP TRIGGER competing_write_after_first_capture').run();
+  for (let i = 0; i < 4 && (await uniqueCaptures()).length < 15; i++) await wake(runtime.mf);
+  const finished = await uniqueCaptures();
+  assert.equal(finished.length, 15);
+  assert.equal(await accepted(), 15);
+  assert.equal((await call('campaign_get', { id: campaign.id })).state, 'finished');
 });
 
 test('an interrupted submission stays unknown across scheduler retries and has an auditable resolution', async t => {
